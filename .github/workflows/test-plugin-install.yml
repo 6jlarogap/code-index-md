@@ -16,6 +16,13 @@ jobs:
         run: |
           python3 scripts/validate-package.py
 
+      - name: Install smoke test dependencies
+        run: |
+          if ! command -v rg || ! command -v jq; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ripgrep jq
+          fi
+
       - name: Validate smoke fixture
         run: |
           chmod +x scripts/smoke-reindex.sh
