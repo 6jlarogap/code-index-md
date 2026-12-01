@@ -409,4 +409,5 @@ run_incremental_shard_case
 run_tier1_pagination_case
 run_tier1_migration_case
 
+python3 "$ROOT_DIR/scripts/check-index-pages.py"
 echo "Reindex smoke OK."

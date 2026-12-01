@@ -9,12 +9,9 @@ Use the generated index before opening indexed source files. The goal is to read
 
 ## Navigation Workflow
 
-1. Inspect the `CODE_INDEX.md` header and relevant headings first; read it whole only when the index is small. For large indexes, search the relevant heading.
-2. If it has `SUBTREES`, open the referenced `.code-index/<dir>.md` for the directory you need.
-3. If a file is marked `HOT`, open the referenced `.code-index/<dir>/<file>.md`.
-4. Read source with the indexed line and size, for example `Read path/to/file.py offset=127 limit=45`. Treat `rows=L` examples as equivalent to `limit=L`.
-5. Follow `Continue:` links in paginated tier files, including singleton-tier links.
-6. If the project is small and `CODE_INDEX.md` is flat, read line numbers directly from it.
+1. Reuse `CODE_INDEX.md` if it is already in context. For an unfamiliar project, start with its header and relevant headings. Open a `SUBTREES` or `HOT` link for the directory or file you need. Follow `Continue:` only when the target requires another page. Each generated index page fits in 8 KiB.
+2. With a known project-relative source path, run `bash /path/to/code-index-md/hooks/reindex.sh --lookup 'docs/design.md'` from the indexed root. Open the returned page directly. Use the full path to distinguish files with the same basename.
+3. With a known heading or symbol, request the exact source excerpt. For example, `bash /path/to/code-index-md/hooks/reindex.sh --lookup 'docs/design.md' 'Compatibility' 3` reads the heading and the next two lines. If you already have the indexed source address, read the source directly with the needed limit, for example `Read path/to/file.py offset=127 limit=45` for a 45-line function. Treat `rows=L` examples as equivalent to `limit=L`.
 
 ## After Edits
 
@@ -62,6 +59,6 @@ Suggested Claude project instruction:
 
 ```markdown
 ## Code Navigation
-CODE_INDEX.md exists in project root. Inspect its header and relevant headings first; read it whole only when the index is small. For large indexes, search the relevant heading, follow tier-1 -> .code-index/<dir>.md -> .code-index/<dir>/<file>.md and any `Continue:` links, then read exact fragments with offset=N limit=L.
+Reuse CODE_INDEX.md if supplied. For a known source path, use the code-index-md skill's `--lookup` command. Otherwise inspect the root and follow only the relevant tier or continuation link. Read exact source fragments with offset=N limit=L.
 Regenerate with bash hooks/reindex.sh after indexed files change.
 ```

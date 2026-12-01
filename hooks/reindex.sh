@@ -17,6 +17,23 @@ if [[ "$ROOT" == "$HOME_ROOT" ]]; then
 fi
 OUTPUT="$ROOT/CODE_INDEX.md"
 INDEX_DIR="$ROOT/.code-index"
+UPDATE_MARKER="$ROOT/.code-index.updating"
+PAGER="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/index-pages.py"
+lock_index() {
+  local lock_id
+  lock_id=$(printf '%s' "$ROOT" | cksum | awk '{print $1}')
+  exec 9>"${TMPDIR:-/tmp}/code-index-md-$lock_id.lock"
+  flock "$@" 9
+}
+if [[ "${1:-}" == --lookup ]]; then
+  shift
+  lock_index -s
+  if [[ -e "$UPDATE_MARKER" ]]; then
+    printf 'code-index: incomplete update; run reindex to rebuild\n' >&2
+    exit 1
+  fi
+  exec python3 "$PAGER" lookup "$ROOT" "$@"
+fi
 MANIFEST="$INDEX_DIR/.manifest"
 TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 HOT_LINES=${HOT_LINES:-500}
@@ -47,9 +64,10 @@ fi
 
 index_js() {
   local f="$1"
+  local rel="${f#$ROOT/}"
   local lines
   lines=$(wc -l < "$f")
-  echo "## $(basename "$f") ($lines lines)"
+  echo "## $rel ($lines lines)"
   awk '
     BEGIN { cnt = 0 }
     /^[[:space:]]*(export[[:space:]]+)?(async[[:space:]]+)?function[[:space:]]+[A-Za-z_$][A-Za-z0-9_$]*[[:space:]]*\(/ {
@@ -229,20 +247,35 @@ clear_pages() {
   rm -f "$dest" "$dest".[0-9]*.md
 }
 
-page_file() {
-  local raw="$1" dest="$2" cap="$3" page=1 start=1 total next name
-  (( cap < 3 )) && cap=3
-  clear_pages "$dest"
-  total=$(wc -l < "$raw")
-  while (( start <= total )); do
-    name="$dest"; (( page > 1 )) && name="$dest.$page.md"
-    next=$((start + cap - 2))
-    sed -n "$start,$((next - 1))p" "$raw" > "$name"
-    if (( next <= total )); then
-      printf '\nContinue: [[%s.%d.md]]\n' "$(basename "$dest")" "$((page + 1))" >> "$name"
+page_basename() {
+  local name="$1" key="$2"
+  local LC_ALL=C
+  if (( ${#name} > 220 )) || [[ "$name" == *'['* || "$name" == *']'* || "$name" =~ \.md\.[0-9]+$ ]]; then
+    printf '%s' "$key" | sha256sum | cut -d' ' -f1
+  else
+    printf '%s\n' "$name"
+  fi
+}
+
+file_page_name() {
+  local dir="$1" rel="$2" base other
+  base="${2##*/}"
+  if [[ "$dir" == __singletons* ]]; then
+    base="${rel//\//-}"
+  fi
+  while IFS= read -r other; do
+    [[ -z "$other" || "$other" == "$rel" ]] && continue
+    if [[ ( "$dir" == __singletons* && "${other//\//-}" == "$base" ) ||
+          ( "$dir" != __singletons* && "${other##*/}" == "$base" ) ]]; then
+      base="$(printf '%s' "$rel" | sha256sum | cut -d' ' -f1)-$base"
+      break
     fi
-    start=$next; page=$((page + 1))
-  done
+  done <<< "${bucket[$dir]}"
+  page_basename "$base" "$rel"
+}
+
+page_file() {
+  python3 "$PAGER" page "$1" "$2" "$3" "$TMP" "$ROOT" || exit 1
 }
 
 # encode_dir: maps dir path → safe filename. Uses $TMP/.dirmap for persistence.
@@ -252,6 +285,8 @@ encode_dir() {
   existing=$(awk -F'\t' -v d="$dir" '$2==d{print $1; exit}' "$TMP/.dirmap" 2>/dev/null || true)
   [[ -n "$existing" ]] && { echo "$existing"; return; }
   if [[ "$dir" == "." ]]; then enc=$(basename "$ROOT"); else enc="${dir//\//-}"; fi
+  [[ "$enc" == __tier1 ]] && enc="__tier1_"
+  enc=$(page_basename "$enc" "$dir")
   base_enc="$enc"
   while awk -F'\t' -v e="$enc" '$1==e{found=1} END{exit !found}' "$TMP/.dirmap" 2>/dev/null; do
     enc="${base_enc}_${n}"; n=$(( n + 1 ))
@@ -286,16 +321,15 @@ emit_tier1() {
         [[ "${file_lang[$rel]}" == "$dir_lang" ]] || dir_lang="mixed"
       done
       [[ "$dir" == "." ]] && dir_display="." || dir_display="${dir}/"
-      t1_sub+="| $dir_display | $dir_lang | $count | $dir_syms | [[.code-index/$dir_enc.md]] |\n"
+      t1_sub+="| $dir_display | $dir_lang | $count | $dir_syms | [[.code-index/$dir_enc.md]] |"$'\n'
       mapfile -t sorted_files < <(printf '%s\n' "${files[@]}" | sort)
       for rel in "${sorted_files[@]}"; do
         [[ -z "$rel" ]] && continue
         hot=${file_hot[$rel]}
         if [[ $hot == 1 ]]; then
-          base=$(basename "$rel")
-          [[ "$dir" == __singletons* ]] && base="${rel//\//-}"
+          base=$(file_page_name "$dir" "$rel")
           lines=${file_lines[$rel]}; syms=${file_symbols[$rel]}
-          t1_hot+="| $rel | $lines | $syms | [[.code-index/$dir_enc/$base.md]] |\n"
+          t1_hot+="| $rel | $lines | $syms | [[.code-index/$dir_enc/$base.md]] |"$'\n'
         fi
       done
   done < <(printf '%s\n' "${!bucket[@]}" | sort)
@@ -304,7 +338,7 @@ emit_tier1() {
   local t1_organs="" _od
   for _od in $REINDEX_EXCLUDE; do
     [[ -f "$ROOT/$_od/CODE_INDEX.md" ]] && \
-      t1_organs+="| ${_od}/ | [[${_od}/CODE_INDEX.md]] |\n"
+      t1_organs+="| ${_od}/ | [[${_od}/CODE_INDEX.md]] |"$'\n'
   done
 
   {
@@ -315,15 +349,15 @@ emit_tier1() {
     printf '> Navigation: tier-1 \xe2\x86\x92 .code-index/<dir>.md \xe2\x86\x92 .code-index/<dir>/<file>.md \xe2\x86\x92 Read offset=N limit=L (rows=L compatible)\n\n'
     [[ -n "$t1_sub" ]] && {
       printf '## SUBTREES\n| Path | Lang | Files | Symbols | Index |\n|------|------|-------|---------|-------|\n'
-      printf '%b' "$t1_sub"; printf '\n'
+      printf '%s' "$t1_sub"; printf '\n'
     }
     [[ -n "$t1_organs" ]] && {
       printf '## ORGANS\n| Path | Sub-pyramid |\n|------|-------------|\n'
-      printf '%b' "$t1_organs"; printf '\n'
+      printf '%s' "$t1_organs"; printf '\n'
     }
     [[ -n "$t1_hot" ]] && {
       printf '## HOT FILES\n| File | Lines | Symbols | Index |\n|------|-------|---------|-------|\n'
-      printf '%b' "$t1_hot"
+      printf '%s' "$t1_hot"
     }
     [[ -n "$t1_inline" ]] && {
       printf '## SINGLE-FILE / ROOT\n%s' "$t1_inline"
@@ -339,8 +373,10 @@ emit_tier1() {
       printf '> Navigation: tier-1 \xe2\x86\x92 .code-index/<dir>.md \xe2\x86\x92 .code-index/<dir>/<file>.md \xe2\x86\x92 Read offset=N limit=L (rows=L compatible)\n\n'
       printf 'Full tier-1 index: [[.code-index/__tier1.md]]\n'
     } > "$OUTPUT.tmp"
-    mv "$OUTPUT.tmp" "$OUTPUT"
+    page_file "$OUTPUT.tmp" "$OUTPUT" "$TIER1_MAX_LINES"
+    rm -f "$OUTPUT.tmp"
   else
+    clear_pages "$INDEX_DIR/__tier1.md"
     page_file "$OUTPUT.raw.$$" "$OUTPUT" "$TIER1_MAX_LINES"
   fi
   rm -f "$OUTPUT.raw.$$"
@@ -357,12 +393,11 @@ emit_tier2() {
     printf '# .code-index/%s.md\n> Full symbols for: %s\n\n' "$dir_enc" "$dir"
     while IFS= read -r rel; do
       [[ -z "$rel" ]] && continue
-      base=$(basename "$rel")
-      [[ "$dir" == __singletons* ]] && base="${rel//\//-}"
+      base=$(file_page_name "$dir" "$rel")
       lines=${file_lines[$rel]}; syms=${file_symbols[$rel]}; hot=${file_hot[$rel]}
       if [[ $hot == 1 ]]; then
         printf '## %s (%s lines) \xe2\x86\x92 HOT [[.code-index/%s/%s.md]]\n\n' \
-          "$base" "$lines" "$dir_enc" "$base"
+          "$rel" "$lines" "$dir_enc" "$base"
       else
         index_${file_lang[$rel]} "$ROOT/$rel"
       fi
@@ -422,7 +457,7 @@ do_incremental() {
 
   if [[ $hot == 1 ]]; then
     local base
-    base=$(basename "$rel")
+    base=$(file_page_name "$dir" "$rel")
     mkdir -p "$INDEX_DIR/$dir_enc"
     local raw="$INDEX_DIR/$dir_enc/$base.raw.$$"
     index_${lang} "$ROOT/$rel" > "$raw"
@@ -431,8 +466,7 @@ do_incremental() {
     [[ $REINDEX_VERBOSE == 1 ]] && echo "REINDEX: tier-3 $INDEX_DIR/$dir_enc/$base.md" >&2
   elif [[ ${old_mhot[$rel]} == 1 ]]; then
     local base
-    base=$(basename "$rel")
-    [[ "$dir" == __singletons* ]] && base="${rel//\//-}"
+    base=$(file_page_name "$dir" "$rel")
     clear_pages "$INDEX_DIR/$dir_enc/$base.md"
   fi
 
@@ -561,7 +595,6 @@ do_full_regen() {
   fi
 
   bound_buckets
-  clear_pages "$OUTPUT"
 
   # small_project check
   local cnt_
@@ -583,7 +616,9 @@ do_full_regen() {
       for rel in "${!file_lang[@]}"; do [[ "${file_lang[$rel]}" == "java" ]] && index_java "$ROOT/$rel"; done
       for rel in "${!file_lang[@]}"; do [[ "${file_lang[$rel]}" == "md" ]]   && index_md   "$ROOT/$rel"; done
       for rel in "${!file_lang[@]}"; do [[ "${file_lang[$rel]}" == "py" ]]   && index_py   "$ROOT/$rel"; done
-    } > "$OUTPUT"
+    } > "$OUTPUT.raw.$$"
+    page_file "$OUTPUT.raw.$$" "$OUTPUT" "$TIER1_MAX_LINES"
+    rm -f "$OUTPUT.raw.$$"
     mv "$TMP/.manifest.tmp" "$TMP/.manifest"
     local OLD="$ROOT/.code-index.old.$$"
     [[ -e "$INDEX_DIR" ]] && mv "$INDEX_DIR" "$OLD"
@@ -610,8 +645,7 @@ do_full_regen() {
       for rel in "${files[@]}"; do
         [[ -z "$rel" ]] && continue
         if [[ ${file_hot[$rel]} == 1 || "$dir" == __singletons* ]]; then
-          local base; base=$(basename "$rel")
-          [[ "$dir" == __singletons* ]] && base="${rel//\//-}"
+          local base; base=$(file_page_name "$dir" "$rel")
           local raw="$TMP/$dir_enc/$base.raw.$$"
           index_${file_lang[$rel]} "$ROOT/$rel" > "$raw"
           page_file "$raw" "$TMP/$dir_enc/$base.md" "$TIER3_MAX_LINES"
@@ -692,11 +726,7 @@ main() {
     exit 0
   fi
   mkdir -p "$INDEX_DIR"
-  local LOCK_ROOT="${TMPDIR:-/tmp}"
-  local LOCK_ID
-  LOCK_ID=$(printf '%s' "$ROOT" | cksum | awk '{print $1}')
-  exec 9>"$LOCK_ROOT/code-index-md-$LOCK_ID.lock"
-  flock 9
+  lock_index
   rm -f "$INDEX_DIR/.lock" 2>/dev/null || true
   # Prune orphaned tmp/old dirs from prior crashes (safe under lock)
   rm -rf "$ROOT"/.code-index.tmp.* "$ROOT"/.code-index.old.* 2>/dev/null || true
@@ -704,7 +734,7 @@ main() {
   # Pass 0: load prior manifest into old_m* arrays
   local -A old_mlines old_msyms old_mhot old_mlang
   local TMP="$INDEX_DIR"   # used by encode_dir in incremental path
-  if [[ -f "$MANIFEST" ]] && [[ "$(head -1 "$MANIFEST")" == "# version: 2" ]]; then
+  if [[ ! -e "$UPDATE_MARKER" && -f "$INDEX_DIR/.routes.sqlite" && -f "$MANIFEST" ]] && [[ "$(head -1 "$MANIFEST")" == "# version: 2" ]]; then
     local mp ml ms mh mg
     while IFS=$'\t' read -r mp ml ms mh mg; do
       [[ "$mp" =~ ^# || "$mp" == "path" ]] && continue
@@ -714,16 +744,21 @@ main() {
   fi
 
   local reason="manual full refresh"
+  : > "$UPDATE_MARKER"
   [[ -n "$FILE_PATH" ]] && reason="missing manifest"
   # Try incremental path first
   if [[ -n "$FILE_PATH" && "${#old_mlines[@]}" -gt 0 ]]; then
     reason="add/delete/rename or changed bucket ownership"
-    do_incremental && return 0
+    if do_incremental; then
+      rm -f -- "$UPDATE_MARKER"
+      return 0
+    fi
   fi
 
   [[ $REINDEX_VERBOSE == 1 ]] && echo "REINDEX: full fallback: $reason" >&2
   # Full regen (TMP will be set as local inside do_full_regen, shadowing main's TMP)
   do_full_regen
+  rm -f -- "$UPDATE_MARKER"
 }
 
 main
